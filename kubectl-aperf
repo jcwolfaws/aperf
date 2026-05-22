@@ -146,6 +146,12 @@ metadata:
   name: ${POD_NAME}
   labels:
     app: aperf
+  annotations:
+    # Prevent Karpenter (including EKS Auto Mode) from evicting the aperf pod
+    # mid-capture during node consolidation. Without this, BestEffort and
+    # Burstable aperf pods can be drained when Karpenter consolidates the
+    # workload onto fewer nodes, leaving the plugin's log-poll loop stuck.
+    karpenter.sh/do-not-disrupt: "true"
 spec:
   nodeName: "${NODE_NAME}"
 ${TOLERATIONS}
@@ -379,8 +385,16 @@ echo -e "${BOLD}Starting program logs...${NC} ${YELLOW}"
 kubectl logs -f ${POD_NAME} -n ${NAMESPACE} --tail=100 &
 LOGS_PID=$!
 
-# Wait until we see the "Waiting for files to be copied" message in the logs
-while ! kubectl logs ${POD_NAME} -n ${NAMESPACE} | grep -q "Waiting for files to be copied"; do
+# Wait until we see the "Waiting for files to be copied" message in the logs.
+# Bail out if the pod disappears (e.g. evicted by node disruption) so we don't
+# spin forever polling a non-existent pod.
+while ! kubectl logs ${POD_NAME} -n ${NAMESPACE} 2>/dev/null | grep -q "Waiting for files to be copied"; do
+  if ! kubectl get pod ${POD_NAME} -n ${NAMESPACE} &>/dev/null; then
+    echo -e "\n${RED}${BOLD}Error: Pod ${POD_NAME} disappeared before completing the capture.${NC}"
+    echo -e "${YELLOW}This usually means the pod was evicted (e.g. by Karpenter consolidation).${NC}"
+    kill $LOGS_PID 2>/dev/null || true
+    exit 1
+  fi
   sleep 5s
 done
 
